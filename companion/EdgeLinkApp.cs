@@ -28,7 +28,13 @@ namespace EdgeLink
                 {
                     Directory.CreateDirectory(DataDir);
                     string path = Path.Combine(DataDir, "edgelink.log");
-                    if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024) File.Delete(path);
+                    // Keep one older file instead of throwing history away (support needs what happened before)
+                    if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024)
+                    {
+                        string old = Path.Combine(DataDir, "edgelink.old.log");
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(path, old);
+                    }
                     File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
                 }
             }
@@ -46,7 +52,8 @@ namespace EdgeLink
                 {
                     StringBuilder report = new StringBuilder();
                     int done = a == "--install-addon" ? TrayContext.InstallAddonFiles(report) : TrayContext.RemoveAddonFiles(report);
-                    Log(a + ": " + report.ToString().Replace(Environment.NewLine, " | "));
+                    Log(a + ": " + report.ToString().Replace(Environment.NewLine, " | ").TrimEnd(' ', '|'));
+                    Log(TrayContext.DescribeWowSearch(true));
                     // 0 = at least one game folder handled, 2 = nothing found or copied
                     return done > 0 ? 0 : 2;
                 }
@@ -137,6 +144,7 @@ namespace EdgeLink
             settings = Settings.Load();
             Directory.CreateDirectory(App.DataDir);
             App.Log("Starting EdgeLink " + Application.ProductVersion + " from " + App.ExeDir + " on port " + settings.Port);
+            LogEnvironment();
 
             bridge = new Bridge();
             bridge.AppVersion = Application.ProductVersion;
@@ -197,6 +205,7 @@ namespace EdgeLink
             menu.Items.Add(inputItem);
             menu.Items.Add(startupItem);
             menu.Items.Add(new ToolStripMenuItem("Open log folder", null, delegate { OpenUrl(App.DataDir); }));
+            menu.Items.Add(new ToolStripMenuItem("Save diagnostic report", null, delegate { SaveDiagnostics(); }));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("Exit", null, delegate { ExitThread(); }));
 
@@ -290,7 +299,7 @@ namespace EdgeLink
             string s;
             double age = bridge.SnapshotAgeSeconds;
             if (!bridge.WowFound) s = "WoW not running";
-            else if (age < 0) s = "WoW found - waiting for the EdgeLink addon";
+            else if (age < 0) s = bridge.CaptureHint != null ? "WoW found - " + bridge.CaptureHint + " (see log)" : "WoW found - waiting for the EdgeLink addon";
             else if (age > 10) s = "Paused (no update for " + (int)age + " s)";
             else s = "Live";
             statusItem.Text = "Status: " + s;
@@ -316,7 +325,7 @@ namespace EdgeLink
         }
 
         // WoW installs: registry InstallPath plus the default folders; game flavors are the _name_ subfolders.
-        static List<string> FindWowFlavors()
+        static List<string> FindWowRoots()
         {
             List<string> roots = new List<string>();
             try
@@ -334,8 +343,13 @@ namespace EdgeLink
             catch { }
             roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "World of Warcraft"));
             roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "World of Warcraft"));
+            return roots.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        static List<string> FindWowFlavors()
+        {
             List<string> flavors = new List<string>();
-            foreach (string root in roots.Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (string root in FindWowRoots())
             {
                 if (!Directory.Exists(root)) continue;
                 foreach (string dir in Directory.GetDirectories(root, "_*_"))
@@ -387,7 +401,8 @@ namespace EdgeLink
         {
             StringBuilder report = new StringBuilder();
             int n = InstallAddonFiles(report);
-            App.Log("Addon install: " + report.ToString().Replace(Environment.NewLine, " | "));
+            App.Log("Addon install: " + report.ToString().Replace(Environment.NewLine, " | ").TrimEnd(' ', '|'));
+            App.Log(DescribeWowSearch(true));
             if (n < 0)
             {
                 MessageBox.Show("The addon files were not found next to EdgeLink.exe (expected addon\\EdgeLink).", "EdgeLink", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -401,6 +416,95 @@ namespace EdgeLink
             report.AppendLine();
             report.AppendLine("Type /reload in game (or restart WoW) to load it.");
             MessageBox.Show(report.ToString(), "EdgeLink addon", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        // Where the addon installer looked, what it found, and whether the WoW that is running is one of those clients.
+        internal static string DescribeWowSearch(bool afterInstall)
+        {
+            List<string> parts = new List<string>();
+            foreach (string root in FindWowRoots()) parts.Add(root + (Directory.Exists(root) ? "" : " (missing)"));
+            List<string> flavors = FindWowFlavors();
+            List<string> found = new List<string>();
+            foreach (string f in flavors)
+            {
+                string dir = Path.Combine(f, "Interface", "AddOns", "EdgeLink"), iface;
+                string v = Directory.Exists(dir) ? SystemInfo.AddonVersionIn(dir, out iface) : null;
+                found.Add(Path.GetFileName(f) + (v == null ? " (no addon)" : " (addon " + (v.Length > 0 ? v : "?") + ")"));
+            }
+            string s = "WoW folders searched: " + string.Join(", ", parts.ToArray()) + ". Clients: " + (found.Count > 0 ? string.Join(", ", found.ToArray()) : "none");
+            string running = SystemInfo.ListProcesses(new string[] { "Wow", "WowClassic", "WowB", "WowT" });
+            if (running != "none")
+            {
+                s += ". Running: " + running;
+                foreach (string f in flavors)
+                    if (running.IndexOf(f + "\\", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return s + ". WoW is running from " + Path.GetFileName(f) + (afterInstall ? ": restart WoW to load a newly installed addon (/reload is enough for an update)" : "");
+                if (running.Contains(":\\")) s += ". WARNING: the running WoW is not in any folder EdgeLink installs to - copy addon\\EdgeLink into its Interface\\AddOns by hand";
+            }
+            return s;
+        }
+
+        void LogEnvironment()
+        {
+            try
+            {
+                App.Log(SystemInfo.DescribeEnvironment());
+                foreach (string m in SystemInfo.Monitors()) App.Log("Monitor: " + m);
+                App.Log("Settings: ProcessNames=" + string.Join(",", settings.ProcessNames) + ", IntervalMs=" + settings.IntervalMs + ", Icons=" + settings.Icons +
+                        ", CheckUpdates=" + settings.CheckUpdates + (settings.UpdateFeed != null ? ", custom UpdateFeed" : "") +
+                        ", control of WoW " + (ReadAllowInput() ? "on" : "off"));
+            }
+            catch (Exception ex) { App.Log("Environment check failed: " + ex.Message); }
+        }
+
+        // Tray -> "Save diagnostic report": one folder with report.txt and the four corner captures, ready to send.
+        void SaveDiagnostics()
+        {
+            string dir = null;
+            try
+            {
+                dir = Path.Combine(App.DataDir, "diagnostics", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                Directory.CreateDirectory(dir);
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("EdgeLink diagnostic report, " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss zzz"));
+                sb.AppendLine("Companion " + Application.ProductVersion + " from " + App.ExeDir);
+                sb.AppendLine(statusItem.Text);
+                sb.AppendLine(SystemInfo.DescribeEnvironment());
+                foreach (string m in SystemInfo.Monitors()) sb.AppendLine("Monitor: " + m);
+                sb.AppendLine(DescribeWowSearch(false));
+                sb.Append(bridge.DiagnosticText(dir));
+                sb.AppendLine();
+                sb.AppendLine("---- edgelink.log (last 400 lines) ----");
+                foreach (string line in LogTail(400)) sb.AppendLine(line);
+                File.WriteAllText(Path.Combine(dir, "report.txt"), sb.ToString());
+                App.Log("Diagnostic report saved to " + dir);
+                OpenUrl(dir);
+                MessageBox.Show("Saved to:\n" + dir + "\n\nSend report.txt and the strip-*.png images to the EdgeLink developer. " +
+                                "The images are only the thin strips at the corners of WoW's window.", "EdgeLink diagnostic report",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                App.Log("Diagnostic report failed: " + ex);
+                MessageBox.Show("Could not save the diagnostic report:\n\n" + ex.Message, "EdgeLink", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        static List<string> LogTail(int count)
+        {
+            List<string> lines = new List<string>();
+            foreach (string name in new string[] { "edgelink.old.log", "edgelink.log" })
+            {
+                string path = Path.Combine(App.DataDir, name);
+                if (!File.Exists(path)) continue;
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (StreamReader r = new StreamReader(fs))
+                {
+                    string line;
+                    while ((line = r.ReadLine()) != null) lines.Add(line);
+                }
+            }
+            return lines.Count > count ? lines.GetRange(lines.Count - count, count) : lines;
         }
 
         const string SettingsKey = @"Software\EdgeLink";

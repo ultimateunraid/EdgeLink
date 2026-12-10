@@ -30,7 +30,7 @@ namespace EdgeLink
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-        [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+        [DllImport("user32.dll", SetLastError = true)] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -43,10 +43,21 @@ namespace EdgeLink
             keybd_event(vk, (byte)MapVirtualKey(vk, 0), down ? 0 : KEYUP, UIntPtr.Zero);
         }
 
+        // What MakeDpiAware managed to set, for the log. Wrong DPI awareness makes the capture look in the wrong place.
+        public static string DpiResult = "not set";
+        static bool dpiDone;
+
         public static void MakeDpiAware()
         {
-            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch { }
-            try { SetProcessDPIAware(); } catch { }
+            if (dpiDone) return;
+            dpiDone = true;
+            try
+            {
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) { DpiResult = "per-monitor v2 set"; return; }
+                DpiResult = "per-monitor v2 refused (error " + Marshal.GetLastWin32Error() + ")";
+            }
+            catch (Exception ex) { DpiResult = "per-monitor v2 unavailable (" + ex.GetType().Name + ")"; }
+            try { DpiResult += SetProcessDPIAware() ? ", system-aware set" : ", system-aware refused"; } catch { DpiResult += ", system-aware unavailable"; }
         }
     }
 
@@ -346,6 +357,7 @@ namespace EdgeLink
                         break;
                     case "H":
                         addonVersion = F(f, 2);
+                        LastAddonVersion = addonVersion;
                         break;
                     case "F":
                         // F  kind  name  class  level  mapID  x  y  area  flags  tag  (friends and group)
@@ -471,6 +483,7 @@ namespace EdgeLink
 
         // The character part of the last parsed snapshot (bags + bank), for the all-characters inventory.
         public static string LastCharKey, LastCharJson;
+        public static string LastAddonVersion = "";   // from the H record, for the log
 
         // uiMapID -> "name\tmapType", filled while parsing; used by the map image cache.
         public static Dictionary<int, string> MapNames = new Dictionary<int, string>();
@@ -783,6 +796,512 @@ namespace EdgeLink
         }
     }
 
+    // Facts about this PC, its displays and the WoW window, for edgelink.log and the diagnostic report.
+    // Everything here is best effort: a failed lookup gives "unknown", never an exception.
+    public static class SystemInfo
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct MONITORINFOEX
+        {
+            public int cbSize;
+            public Native.RECT rcMonitor, rcWork;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+        }
+        delegate bool MonitorEnumProc(IntPtr hMon, IntPtr hdc, ref Native.RECT rc, IntPtr data);
+        [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr hMon, ref MONITORINFOEX mi);
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
+        [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr hMon, int type, out uint dpiX, out uint dpiY);
+        [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out Native.RECT rect);
+        [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int index);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [DllImport("user32.dll")] static extern IntPtr GetThreadDpiAwarenessContext();
+        [DllImport("user32.dll")] static extern int GetAwarenessFromDpiAwarenessContext(IntPtr ctx);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder sb, ref int size);
+        [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long creation, out long exit, out long kernel, out long user);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int cls, out int info, int len, out int retLen);
+
+        // Display configuration: monitor names and whether HDR (advanced colour) is on.
+        [StructLayout(LayoutKind.Sequential)] struct LUID { public uint Low; public int High; }
+        [StructLayout(LayoutKind.Sequential)] struct PATH_SOURCE { public LUID adapterId; public uint id, modeInfoIdx, statusFlags; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct PATH_TARGET
+        {
+            public LUID adapterId;
+            public uint id, modeInfoIdx, outputTechnology, rotation, scaling, refreshNum, refreshDen, scanLineOrdering;
+            public int targetAvailable;
+            public uint statusFlags;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct PATH_INFO { public PATH_SOURCE source; public PATH_TARGET target; public uint flags; }
+        [StructLayout(LayoutKind.Sequential, Size = 64)] struct MODE_INFO { public uint infoType, id; public LUID adapterId; }
+        [StructLayout(LayoutKind.Sequential)] struct INFO_HEADER { public uint type, size; public LUID adapterId; public uint id; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct SOURCE_NAME { public INFO_HEADER header; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string gdiName; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct TARGET_NAME
+        {
+            public INFO_HEADER header;
+            public uint flags, outputTechnology;
+            public ushort edidManufactureId, edidProductCodeId;
+            public uint connectorInstance;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string friendlyName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string devicePath;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct ADVANCED_COLOR { public INFO_HEADER header; public uint value, colorEncoding, bitsPerColorChannel; }
+        [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPaths, out uint numModes);
+        [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint numPaths, [Out] PATH_INFO[] paths, ref uint numModes, [Out] MODE_INFO[] modes, IntPtr topology);
+        [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref SOURCE_NAME info);
+        [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref TARGET_NAME info);
+        [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref ADVANCED_COLOR info);
+
+        const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, TOKEN_QUERY = 0x0008;
+        const int TokenElevation = 20, GWL_STYLE = -16;
+        const uint WS_CAPTION = 0x00C00000, WS_POPUP = 0x80000000;
+
+        // "\\.\DISPLAY2" -> "\"Xeneon Edge\", HDR off"
+        static Dictionary<string, string> DisplayNames()
+        {
+            Dictionary<string, string> result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                uint np, nm;
+                if (GetDisplayConfigBufferSizes(2, out np, out nm) != 0) return result;   // QDC_ONLY_ACTIVE_PATHS
+                PATH_INFO[] paths = new PATH_INFO[np];
+                MODE_INFO[] modes = new MODE_INFO[nm];
+                if (QueryDisplayConfig(2, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return result;
+                for (int i = 0; i < np; i++)
+                {
+                    SOURCE_NAME sn = new SOURCE_NAME();
+                    sn.header.type = 1; sn.header.size = (uint)Marshal.SizeOf(typeof(SOURCE_NAME));
+                    sn.header.adapterId = paths[i].source.adapterId; sn.header.id = paths[i].source.id;
+                    if (DisplayConfigGetDeviceInfo(ref sn) != 0 || string.IsNullOrEmpty(sn.gdiName)) continue;
+                    TARGET_NAME tn = new TARGET_NAME();
+                    tn.header.type = 2; tn.header.size = (uint)Marshal.SizeOf(typeof(TARGET_NAME));
+                    tn.header.adapterId = paths[i].target.adapterId; tn.header.id = paths[i].target.id;
+                    string name = DisplayConfigGetDeviceInfo(ref tn) == 0 && !string.IsNullOrEmpty(tn.friendlyName) ? "\"" + tn.friendlyName + "\", " : "";
+                    ADVANCED_COLOR ac = new ADVANCED_COLOR();
+                    ac.header.type = 9; ac.header.size = (uint)Marshal.SizeOf(typeof(ADVANCED_COLOR));
+                    ac.header.adapterId = paths[i].target.adapterId; ac.header.id = paths[i].target.id;
+                    string hdr = "HDR unknown";
+                    if (DisplayConfigGetDeviceInfo(ref ac) == 0)
+                        hdr = (ac.value & 2) != 0 ? "HDR/advanced colour ON" : (ac.value & 1) != 0 ? "HDR off (supported)" : "no HDR";
+                    string text = name + hdr;
+                    if (result.ContainsKey(sn.gdiName)) result[sn.gdiName] += "; " + text; else result[sn.gdiName] = text;
+                }
+            }
+            catch (Exception) { }
+            return result;
+        }
+
+        static string DescribeMonitor(IntPtr hMon, Dictionary<string, string> names, out Native.RECT bounds)
+        {
+            bounds = new Native.RECT();
+            MONITORINFOEX mi = new MONITORINFOEX();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEX));
+            if (!GetMonitorInfo(hMon, ref mi)) return "unknown monitor";
+            bounds = mi.rcMonitor;
+            Native.RECT r = mi.rcMonitor;
+            string dpi = "scale unknown";
+            try
+            {
+                uint dx, dy;
+                if (GetDpiForMonitor(hMon, 0, out dx, out dy) == 0) dpi = (dx * 100 / 96) + "% (" + dx + " dpi)";
+            }
+            catch (Exception) { }
+            string extra;
+            names.TryGetValue(mi.szDevice ?? "", out extra);
+            return mi.szDevice + " " + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + " at (" + r.Left + "," + r.Top + ") " + dpi +
+                   ((mi.dwFlags & 1) != 0 ? " primary" : "") + (string.IsNullOrEmpty(extra) ? "" : " " + extra);
+        }
+
+        public static List<string> Monitors()
+        {
+            List<string> lines = new List<string>();
+            try
+            {
+                Dictionary<string, string> names = DisplayNames();
+                MonitorEnumProc cb = delegate (IntPtr h, IntPtr dc, ref Native.RECT rc, IntPtr d)
+                {
+                    Native.RECT b;
+                    lines.Add(DescribeMonitor(h, names, out b));
+                    return true;
+                };
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, cb, IntPtr.Zero);
+                GC.KeepAlive(cb);
+            }
+            catch (Exception ex) { lines.Add("monitor list failed: " + ex.Message); }
+            return lines;
+        }
+
+        static string RegString(string key, string name)
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(key))
+                {
+                    object v = k == null ? null : k.GetValue(name);
+                    return v == null ? "" : v.ToString();
+                }
+            }
+            catch (Exception) { return ""; }
+        }
+
+        public static string DpiAwareness()
+        {
+            try
+            {
+                switch (GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()))
+                {
+                    case 0: return "unaware";
+                    case 1: return "system";
+                    case 2: return "per-monitor";
+                }
+            }
+            catch (Exception) { }
+            return "unknown";
+        }
+
+        static string Elevation(IntPtr process)
+        {
+            IntPtr token;
+            if (!OpenProcessToken(process, TOKEN_QUERY, out token)) return "unknown";
+            try
+            {
+                int elevated, len;
+                return GetTokenInformation(token, TokenElevation, out elevated, 4, out len) ? (elevated != 0 ? "yes" : "no") : "unknown";
+            }
+            finally { CloseHandle(token); }
+        }
+
+        public static string DescribeEnvironment()
+        {
+            const string nt = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+            string build = RegString(nt, "CurrentBuild"), ubr = RegString(nt, "UBR");
+            int b;
+            string name = int.TryParse(build, out b) && b >= 22000 ? "Windows 11" : RegString(nt, "ProductName");
+            string icue = "unknown";
+            try { icue = Process.GetProcessesByName("iCUE").Length > 0 ? "running" : "not running"; } catch (Exception) { }
+            return "System: " + name + " " + RegString(nt, "DisplayVersion") + " (build " + build + (ubr.Length > 0 ? "." + ubr : "") + ")" +
+                   ", 64-bit OS " + (Environment.Is64BitOperatingSystem ? "yes" : "no") + ", 64-bit process " + (Environment.Is64BitProcess ? "yes" : "no") +
+                   ", .NET release " + RegString(@"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full", "Release") +
+                   ", DPI awareness " + DpiAwareness() + " (" + Native.DpiResult + ")" +
+                   ", EdgeLink elevated " + Elevation(GetCurrentProcess()) + ", iCUE " + icue;
+        }
+
+        public class WowWindow
+        {
+            public uint Pid;
+            public string ExePath = "", ExeVersion = "", Title = "", Monitor = "", Mode = "", Elevated = "unknown";
+            public DateTime? Started;
+            public int ClientW, ClientH, ScreenX, ScreenY;
+            public uint Dpi;
+
+            public string Geometry
+            {
+                get { return "client " + ClientW + "x" + ClientH + " at screen (" + ScreenX + "," + ScreenY + "), " + Mode + ", window DPI " + (Dpi == 0 ? "unknown" : Dpi.ToString()) + ", on " + Monitor; }
+            }
+
+            public string Describe()
+            {
+                return "pid " + Pid + ", \"" + Title + "\", " + (ExePath.Length > 0 ? ExePath : "path unknown") +
+                       (ExeVersion.Length > 0 ? " (build " + ExeVersion + ")" : "") +
+                       ", started " + (Started.HasValue ? Started.Value.ToString("yyyy-MM-dd HH:mm:ss") : "unknown") +
+                       ", elevated " + Elevated + "; " + Geometry;
+            }
+        }
+
+        public static WowWindow Inspect(IntPtr hwnd)
+        {
+            WowWindow w = new WowWindow();
+            try
+            {
+                GetWindowThreadProcessId(hwnd, out w.Pid);
+                StringBuilder title = new StringBuilder(256);
+                GetWindowText(hwnd, title, title.Capacity);
+                w.Title = title.ToString();
+                IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, w.Pid);
+                if (h != IntPtr.Zero)
+                {
+                    try
+                    {
+                        StringBuilder sb = new StringBuilder(1024);
+                        int size = sb.Capacity;
+                        if (QueryFullProcessImageName(h, 0, sb, ref size)) w.ExePath = sb.ToString();
+                        long created, exit, kernel, user;
+                        if (GetProcessTimes(h, out created, out exit, out kernel, out user) && created > 0) w.Started = DateTime.FromFileTime(created);
+                        w.Elevated = Elevation(h);
+                    }
+                    finally { CloseHandle(h); }
+                }
+                else w.Elevated = "unknown (process can't be opened - WoW may run as administrator)";
+                if (w.ExePath.Length > 0)
+                {
+                    try { w.ExeVersion = FileVersionInfo.GetVersionInfo(w.ExePath).FileVersion ?? ""; } catch (Exception) { }
+                }
+
+                Native.RECT rc;
+                Native.GetClientRect(hwnd, out rc);
+                w.ClientW = rc.Right - rc.Left; w.ClientH = rc.Bottom - rc.Top;
+                Native.POINT pt = new Native.POINT();
+                Native.ClientToScreen(hwnd, ref pt);
+                w.ScreenX = pt.X; w.ScreenY = pt.Y;
+                try { w.Dpi = GetDpiForWindow(hwnd); } catch (Exception) { }
+
+                Native.RECT mon;
+                w.Monitor = DescribeMonitor(MonitorFromWindow(hwnd, 2), DisplayNames(), out mon);   // MONITOR_DEFAULTTONEAREST
+                Native.RECT wr;
+                GetWindowRect(hwnd, out wr);
+                uint style = (uint)GetWindowLong(hwnd, GWL_STYLE);
+                bool caption = (style & WS_CAPTION) == WS_CAPTION;
+                bool coversMonitor = wr.Left <= mon.Left && wr.Top <= mon.Top && wr.Right >= mon.Right && wr.Bottom >= mon.Bottom;
+                if (Native.IsIconic(hwnd)) w.Mode = "minimised";
+                else if (!caption && coversMonitor) w.Mode = "fullscreen (borderless or exclusive)";
+                else if (caption) w.Mode = "windowed";
+                else w.Mode = "borderless window" + ((style & WS_POPUP) != 0 ? " (popup)" : "");
+            }
+            catch (Exception ex) { w.Mode += " [inspect failed: " + ex.Message + "]"; }
+            return w;
+        }
+
+        // Every running process with one of the names, with its path: two clients at once is a common mix-up.
+        public static string ListProcesses(string[] names)
+        {
+            List<string> parts = new List<string>();
+            foreach (string name in names)
+            {
+                Process[] ps;
+                try { ps = Process.GetProcessesByName(name); } catch (Exception) { continue; }
+                foreach (Process p in ps)
+                {
+                    string path = "path unknown";
+                    IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)p.Id);
+                    if (h != IntPtr.Zero)
+                    {
+                        StringBuilder sb = new StringBuilder(1024);
+                        int size = sb.Capacity;
+                        if (QueryFullProcessImageName(h, 0, sb, ref size)) path = sb.ToString();
+                        CloseHandle(h);
+                    }
+                    bool window = false;
+                    try { window = p.MainWindowHandle != IntPtr.Zero; } catch (Exception) { }
+                    parts.Add(name + ".exe pid " + p.Id + " " + path + (window ? "" : " (no window)"));
+                }
+            }
+            return parts.Count == 0 ? "none" : string.Join("; ", parts.ToArray());
+        }
+
+        // Version line ("## Version: 1.9.1") and interface line from the addon's .toc files.
+        public static string AddonVersionIn(string addonDir, out string iface)
+        {
+            iface = "";
+            string version = "";
+            try
+            {
+                foreach (string toc in Directory.GetFiles(addonDir, "EdgeLink*.toc"))
+                {
+                    foreach (string line in File.ReadAllLines(toc))
+                    {
+                        if (line.StartsWith("## Version:")) version = line.Substring(11).Trim();
+                        else if (line.StartsWith("## Interface:")) iface += (iface.Length > 0 ? "; " : "") + Path.GetFileName(toc) + " " + line.Substring(13).Trim();
+                    }
+                }
+            }
+            catch (Exception) { }
+            return version;
+        }
+
+        // Is the addon in the client folder WoW actually runs from, which version, and was it added after WoW started?
+        public static string AddonCheck(string exePath, DateTime? started, string companionVersion)
+        {
+            if (string.IsNullOrEmpty(exePath)) return "Addon check: skipped, WoW's folder is unknown";
+            string flavor = Path.GetDirectoryName(exePath);
+            string dir = Path.Combine(flavor, "Interface", "AddOns", "EdgeLink");
+            if (!Directory.Exists(dir))
+                return "WARNING: the EdgeLink addon is not installed in the client that is running (" + flavor + "). Use Install / update WoW addon, then restart WoW.";
+            string iface;
+            string version = AddonVersionIn(dir, out iface);
+            string s = "Addon in the running client: " + dir + ", version " + (version.Length > 0 ? version : "unknown") + ", interface " + (iface.Length > 0 ? iface : "unknown");
+            string cv = companionVersion ?? "";
+            if (cv.EndsWith(".0") && cv.Split('.').Length == 4) cv = cv.Substring(0, cv.Length - 2);
+            if (version.Length > 0 && cv.Length > 0 && version != cv) s += ". WARNING: the companion is " + cv + "; reinstall the addon from the tray menu";
+            try
+            {
+                DateTime created = Directory.GetCreationTime(dir);
+                if (started.HasValue && created > started.Value)
+                    s += ". WARNING: the addon folder was created " + created.ToString("HH:mm:ss") + ", after WoW started - WoW only finds new addons when it starts, so restart WoW";
+            }
+            catch (Exception) { }
+            return s;
+        }
+    }
+
+    // Looks at what is really on screen where the strip should be. Run when nothing decodes for a while,
+    // and for the diagnostic report. Explains *why* the companion is still "waiting for the EdgeLink addon".
+    public static class CaptureProbe
+    {
+        public class Result
+        {
+            public string Hint;                         // short, for the tray status; null = nothing wrong found
+            public string Advice = "";                  // one sentence for the log
+            public List<string> Lines = new List<string>();
+            public Bitmap[] Corners = new Bitmap[4];    // raw strip captures (only when asked for)
+        }
+
+        public static readonly string[] CornerNames = { "top-left", "top-right", "bottom-left", "bottom-right" };
+        const int NearTolerance = 40;                   // summed |dR|+|dG| still counted as "the strip, with changed colours"
+
+        static int Diff(Color c) { return Math.Abs(c.R - Protocol.Magic1) + Math.Abs(c.G - Protocol.Magic2); }
+        static bool Close(Color a, Color b) { return Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B) <= 9; }
+
+        public static Result Run(IntPtr hwnd, bool keepImages)
+        {
+            Result r = new Result();
+            Native.RECT rc;
+            Native.GetClientRect(hwnd, out rc);
+            int cw = rc.Right - rc.Left, ch = rc.Bottom - rc.Top;
+            Native.POINT o = new Native.POINT();
+            Native.ClientToScreen(hwnd, ref o);
+            if (cw <= 0 || ch <= 0)
+            {
+                r.Hint = "WoW's window has no size"; r.Advice = "WoW's window reports an empty client area (minimised?).";
+                return r;
+            }
+            int w = Protocol.Blocks * Protocol.BlockPx, h = Protocol.BlockPx, half = Protocol.BlockPx / 2;
+            string cornerUnreadable = null, cornerShifted = null, cornerOk = null;
+            int shiftedBy = 0;
+
+            for (int c = 0; c < 4; c++)
+            {
+                int x = (c == 1 || c == 3) ? Math.Max(0, cw - w) : 0, y = (c == 2 || c == 3) ? Math.Max(0, ch - h) : 0;
+                Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+                try
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                        g.CopyFromScreen(o.X + x, o.Y + y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                    Color first = bmp.GetPixel(half, half);
+                    int black = 0;
+                    HashSet<int> colours = new HashSet<int>();
+                    for (int i = 0; i < Protocol.Blocks; i++)
+                    {
+                        Color px = bmp.GetPixel(i * Protocol.BlockPx + half, half);
+                        if (px.R < 8 && px.G < 8 && px.B < 8) black++;
+                        colours.Add(px.ToArgb());
+                    }
+                    string err;
+                    Page p = Protocol.Decode(bmp, 0, 0, out err);
+                    string verdict;
+                    if (p != null) { verdict = "strip OK (page " + (p.Index + 1) + "/" + p.Count + ")"; if (cornerOk == null) cornerOk = CornerNames[c]; }
+                    else if (err != null) { verdict = "strip found but unreadable (" + err + ")"; if (cornerUnreadable == null) cornerUnreadable = CornerNames[c] + " (" + err + ")"; }
+                    else if (Diff(first) <= NearTolerance && first.B <= 12)
+                    {
+                        verdict = "looks like the strip with changed colours (expected " + Protocol.Magic1 + "," + Protocol.Magic2 + ")";
+                        if (cornerShifted == null) { cornerShifted = CornerNames[c]; shiftedBy = Diff(first); }
+                    }
+                    else if (black == Protocol.Blocks) verdict = "all black";
+                    else verdict = "no strip";
+                    r.Lines.Add(CornerNames[c] + " at client (" + x + "," + y + "): first block RGB(" + first.R + "," + first.G + "," + first.B + "), " +
+                                colours.Count + " colours, " + black + "/" + Protocol.Blocks + " black - " + verdict);
+                    if (keepImages) { r.Corners[c] = bmp; bmp = null; }
+                }
+                catch (Exception ex) { r.Lines.Add(CornerNames[c] + ": capture failed - " + ex.Message); }
+                finally { if (bmp != null) bmp.Dispose(); }
+            }
+
+            // Whole client area: is the picture capturable at all, and is the strip anywhere else?
+            long blackPx = 0, total = 0;
+            int exactX = -1, exactY = -1, nearX = -1, nearY = -1, nearDiff = int.MaxValue;
+            bool scanned = false;
+            if ((long)cw * ch <= 40000000L)
+            {
+                try
+                {
+                    using (Bitmap full = new Bitmap(cw, ch, PixelFormat.Format32bppArgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(full))
+                            g.CopyFromScreen(o.X, o.Y, 0, 0, new Size(cw, ch), CopyPixelOperation.SourceCopy);
+                        BitmapData bd = full.LockBits(new Rectangle(0, 0, cw, ch), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                        try
+                        {
+                            int[] row = new int[cw], below = new int[cw];
+                            for (int yy = 0; yy + 3 < ch; yy++)
+                            {
+                                Marshal.Copy(new IntPtr(bd.Scan0.ToInt64() + (long)yy * bd.Stride), row, 0, cw);
+                                bool belowLoaded = false;
+                                for (int xx = 0; xx < cw; xx++)
+                                {
+                                    Color px = Color.FromArgb(row[xx]);
+                                    total++;
+                                    if (px.R < 8 && px.G < 8 && px.B < 8) blackPx++;
+                                    int d = Diff(px);
+                                    if (d > NearTolerance || px.B > 12 || xx + 3 >= cw) continue;
+                                    // A real block is a 4x4 square of one colour: check the right and lower edges.
+                                    if (!Close(px, Color.FromArgb(row[xx + 3]))) continue;
+                                    if (!belowLoaded) { Marshal.Copy(new IntPtr(bd.Scan0.ToInt64() + (long)(yy + 3) * bd.Stride), below, 0, cw); belowLoaded = true; }
+                                    if (!Close(px, Color.FromArgb(below[xx]))) continue;
+                                    if (d == 0 && (px.B == 1 || px.B == 2)) { if (exactX < 0) { exactX = xx; exactY = yy; } }
+                                    else if (d < nearDiff)
+                                    {
+                                        // Colour changes don't move the strip, so a look-alike only counts near where block 1 should be
+                                        // (reddish 4x4 squares elsewhere are just the game).
+                                        bool nearCorner = (xx <= 16 || Math.Abs(xx - (cw - w)) <= 16) && (yy <= 16 || Math.Abs(yy - (ch - h)) <= 16);
+                                        if (nearCorner) { nearDiff = d; nearX = xx; nearY = yy; }
+                                    }
+                                }
+                            }
+                            scanned = true;
+                        }
+                        finally { full.UnlockBits(bd); }
+                    }
+                }
+                catch (Exception ex) { r.Lines.Add("whole-window scan failed - " + ex.Message); }
+            }
+            if (scanned)
+            {
+                r.Lines.Add("whole window: " + (total == 0 ? 0 : blackPx * 100 / total) + "% black, strip start " +
+                            (exactX >= 0 ? "found at client (" + exactX + "," + exactY + ")" : "not found") +
+                            (nearX >= 0 ? ", closest look-alike at (" + nearX + "," + nearY + ") off by " + nearDiff : ""));
+            }
+
+            // Most specific explanation first.
+            if (cornerOk != null) { r.Advice = "The strip reads fine in the " + cornerOk + " corner right now."; return r; }
+            if (scanned && total > 0 && blackPx * 100 / total >= 98)
+            {
+                r.Hint = "WoW's picture can't be captured";
+                r.Advice = "Everything EdgeLink captures from WoW's window is black: WoW is probably in exclusive fullscreen or its picture is protected. Set WoW's Display Mode to Windowed (Fullscreen).";
+            }
+            else if (cornerUnreadable != null)
+            {
+                r.Hint = "strip unreadable";
+                r.Advice = "The strip is in the " + cornerUnreadable + " corner but its data doesn't check out: something changes its colours slightly or draws over part of it (colour filters, HDR, overlays, resolution scaling).";
+            }
+            else if (cornerShifted != null || (nearX >= 0 && exactX < 0))
+            {
+                r.Hint = "strip colours changed (HDR?)";
+                r.Advice = "Something on screen looks like the strip but its colours are off by " + (cornerShifted != null ? shiftedBy : nearDiff) +
+                           ". Turn off HDR / Auto HDR, night light and colour filters (NVIDIA Digital Vibrance or Filters, AMD colour enhancement, ReShade).";
+            }
+            else if (exactX >= 0)
+            {
+                r.Hint = "strip not in a corner";
+                r.Advice = "The strip is on screen at client (" + exactX + "," + exactY + ") of a " + cw + "x" + ch + " window, not in a corner where EdgeLink reads it. Report this (scaling or position bug).";
+            }
+            else
+            {
+                r.Hint = "no strip on screen";
+                r.Advice = "No strip is visible in WoW's window. In game, type /edgelink to check the addon is on, and make sure no other window covers WoW." +
+                           (scanned ? "" : " (The window is too large for the whole-window scan.)");
+            }
+            return r;
+        }
+    }
+
     public class Bridge
     {
         // Version of the program hosting the bridge (EdgeLink.exe sets it; empty for the PowerShell fallback)
@@ -997,7 +1516,130 @@ namespace EdgeLink
         // 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right
         volatile int corner;
         int misses;
-        static readonly string[] CornerNames = { "top-left", "top-right", "bottom-left", "bottom-right" };
+        static readonly string[] CornerNames = CaptureProbe.CornerNames;
+
+        // ---- Diagnostics (edgelink.log). Everything is logged on a change of state or at most once a minute,
+        // so a PC that never sees the strip writes a few lines an hour, not thousands.
+        volatile string captureHint;
+        public string CaptureHint { get { return captureHint; } }   // short reason shown in the tray, null when nothing is known
+        IntPtr loggedHwnd;
+        string loggedGeometry = "";
+        bool loggedIconic, streamLive;
+        int lastLoggedCorner = -1, probesRun, geometryCounter;
+        DateTime wowSeenUtc, lastGoodPageUtc, nextProbeUtc, nextErrorLogUtc;
+        string lastProbeText = "";
+        long minuteOk;
+        readonly Dictionary<string, int> minuteErrors = new Dictionary<string, int>();
+        readonly HashSet<string> loggedExceptions = new HashSet<string>();
+
+        void OnWowWindow(IntPtr hwnd)
+        {
+            DateTime now = DateTime.UtcNow;
+            if (hwnd == IntPtr.Zero)
+            {
+                Log("WoW window gone (WoW closed or restarting)");
+                captureHint = null;
+            }
+            else
+            {
+                SystemInfo.WowWindow info = SystemInfo.Inspect(hwnd);
+                Log("WoW window found: " + info.Describe());
+                Log(SystemInfo.AddonCheck(info.ExePath, info.Started, AppVersion));
+                string all = SystemInfo.ListProcesses(ProcessNames);
+                if (all.Contains(";")) Log("Several WoW processes are running (EdgeLink reads the first with a window): " + all);
+                loggedGeometry = info.Geometry;
+                loggedIconic = Native.IsIconic(hwnd);
+                captureHint = null;
+            }
+            loggedHwnd = hwnd;
+            lastLoggedCorner = -1;
+            streamLive = false;
+            probesRun = 0;
+            lastProbeText = "";
+            wowSeenUtc = now;
+            nextProbeUtc = now.AddSeconds(8);
+        }
+
+        // Called about once a second from the capture loop.
+        void CheckWindowChanges(IntPtr hwnd)
+        {
+            bool iconic = Native.IsIconic(hwnd);
+            if (iconic != loggedIconic)
+            {
+                loggedIconic = iconic;
+                Log(iconic ? "WoW minimised (no capture while minimised)" : "WoW restored");
+                if (iconic) return;
+            }
+            if (iconic) return;
+            SystemInfo.WowWindow info = SystemInfo.Inspect(hwnd);
+            if (info.Geometry != loggedGeometry)
+            {
+                loggedGeometry = info.Geometry;
+                Log("WoW window changed: " + info.Geometry);
+            }
+        }
+
+        void OnGoodPage(Page p)
+        {
+            lastGoodPageUtc = DateTime.UtcNow;
+            minuteOk++;
+            if (corner != lastLoggedCorner)
+            {
+                lastLoggedCorner = corner;
+                Log("Strip found in the " + CornerNames[corner] + " corner (protocol " + (p.HasPos ? "2" : "1") + ")" +
+                    (probesRun > 0 ? " after " + (int)(lastGoodPageUtc - wowSeenUtc).TotalSeconds + " s" : ""));
+            }
+            captureHint = null;
+        }
+
+        void PeriodicDiagnostics(IntPtr hwnd)
+        {
+            DateTime now = DateTime.UtcNow;
+
+            // Snapshot stream on/off
+            double age = SnapshotAgeSeconds;
+            bool live = age >= 0 && age < 10;
+            if (live != streamLive)
+            {
+                streamLive = live;
+                if (live) Log("Receiving data from the addon (addon version " + (SnapshotParser.LastAddonVersion.Length > 0 ? SnapshotParser.LastAddonVersion : "unknown") +
+                              ", " + Interlocked.Read(ref snapshots) + " snapshot(s) so far)");
+                else Log("No complete snapshot from the addon for 10 s (pages read in the last second: " + ((now - lastGoodPageUtc).TotalSeconds < 1 ? "yes" : "no") + ")");
+            }
+
+            // Read errors, summed per minute
+            if (now >= nextErrorLogUtc)
+            {
+                nextErrorLogUtc = now.AddSeconds(60);
+                if (minuteErrors.Count > 0)
+                {
+                    List<string> parts = new List<string>();
+                    foreach (KeyValuePair<string, int> kv in minuteErrors) parts.Add(kv.Key + " x" + kv.Value);
+                    Log("Strip read errors in the last minute: " + string.Join(", ", parts.ToArray()) + " (good pages " + minuteOk + ", corner " + CornerNames[corner] + ")");
+                    minuteErrors.Clear();
+                }
+                minuteOk = 0;
+            }
+
+            // Nothing readable for a while: look at the screen and say why (8 s after WoW appears, then every minute, then every 5 minutes)
+            if (now >= nextProbeUtc && (now - lastGoodPageUtc).TotalSeconds > 5 && !Native.IsIconic(hwnd))
+            {
+                probesRun++;
+                nextProbeUtc = now.AddSeconds(probesRun < 3 ? 60 : 300);
+                CaptureProbe.Result r = CaptureProbe.Run(hwnd, false);
+                captureHint = r.Hint;
+                string text = r.Advice + " | " + string.Join(" | ", r.Lines.ToArray());
+                string withoutNumbers = System.Text.RegularExpressions.Regex.Replace(text, @"\d+", "#");
+                if (withoutNumbers != lastProbeText)
+                {
+                    lastProbeText = withoutNumbers;
+                    Log("Capture check: no strip read for " + (lastGoodPageUtc == DateTime.MinValue ? "the whole session" : (int)(now - lastGoodPageUtc).TotalSeconds + " s") +
+                        ". " + r.Advice);
+                    foreach (string line in r.Lines) Log("   " + line);
+                }
+                else Log("Capture check: unchanged (" + (r.Hint ?? "ok") + ")");
+            }
+        }
 
         void CaptureLoop()
         {
@@ -1017,7 +1659,10 @@ namespace EdgeLink
                             if (searchCounter-- <= 0) { hwnd = FindWow(); searchCounter = 30; }
                         }
                         wowFound = hwnd != IntPtr.Zero;
-                        if (!wowFound || Native.IsIconic(hwnd)) { Thread.Sleep(250); continue; }
+                        if (hwnd != loggedHwnd) OnWowWindow(hwnd);
+                        if (!wowFound) { Thread.Sleep(250); continue; }
+                        if (++geometryCounter >= 30) { geometryCounter = 0; CheckWindowChanges(hwnd); }
+                        if (Native.IsIconic(hwnd)) { Thread.Sleep(250); continue; }
                         // The strip can sit in any corner (/edgelink corner in game): look in the last good one,
                         // and after ~1 s without a strip there, try the next corner.
                         Native.RECT rc;
@@ -1031,18 +1676,57 @@ namespace EdgeLink
                         Interlocked.Increment(ref framesRead);
                         string err;
                         Page p = Protocol.Decode(bmp, 0, 0, out err);
-                        if (p != null) { Feed(p); misses = 0; }
-                        else if (err != null) FeedError(err);
+                        if (p != null) { Feed(p); OnGoodPage(p); misses = 0; }
+                        else if (err != null)
+                        {
+                            FeedError(err);
+                            int n;
+                            minuteErrors.TryGetValue(err, out n);
+                            minuteErrors[err] = n + 1;
+                        }
                         else if (++misses >= 30) { misses = 0; corner = (corner + 1) % 4; }
+                        PeriodicDiagnostics(hwnd);
                     }
                     catch (Exception ex)
                     {
                         lastError = ex.Message;
+                        bool first;
+                        lock (loggedExceptions) first = loggedExceptions.Count < 20 && loggedExceptions.Add(ex.GetType().Name + ": " + ex.Message);
+                        if (first) Log("Capture error (logged once): " + ex);
                         Thread.Sleep(500);
                     }
                     Thread.Sleep(IntervalMs);
                 }
             }
+        }
+
+        // Plain-text section for the tray's diagnostic report. Saves the four corner captures as PNGs in imageDir (when given).
+        public string DiagnosticText(string imageDir)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("Settings: ProcessNames=" + string.Join(",", ProcessNames) + ", IntervalMs=" + IntervalMs + ", Port=" + Port + ", HTTPS " + (HttpsEnabled ? "on" : "off"));
+            sb.AppendLine("Stats: frames " + Interlocked.Read(ref framesRead) + ", pages ok " + PagesOk + ", pages bad " + PagesBad + ", snapshots " + Interlocked.Read(ref snapshots) +
+                          ", last error '" + lastError + "', corner " + CornerNames[corner] + ", snapshot age " + SnapshotAgeSeconds.ToString("0.0", CultureInfo.InvariantCulture) +
+                          " s, addon version " + (SnapshotParser.LastAddonVersion.Length > 0 ? SnapshotParser.LastAddonVersion : "not seen") +
+                          ", requests http " + requestsHttp + " / https " + requestsHttps + ", TLS failures " + tlsFailures + (lastTlsError.Length > 0 ? " (" + lastTlsError + ")" : ""));
+            sb.AppendLine("WoW processes: " + SystemInfo.ListProcesses(ProcessNames));
+            IntPtr hwnd = FindWow();
+            if (hwnd == IntPtr.Zero) { sb.AppendLine("WoW window: not found"); return sb.ToString(); }
+            SystemInfo.WowWindow info = SystemInfo.Inspect(hwnd);
+            sb.AppendLine("WoW window: " + info.Describe());
+            sb.AppendLine(SystemInfo.AddonCheck(info.ExePath, info.Started, AppVersion));
+            if (Native.IsIconic(hwnd)) { sb.AppendLine("WoW is minimised: restore it and save the report again to include the capture check."); return sb.ToString(); }
+            CaptureProbe.Result r = CaptureProbe.Run(hwnd, imageDir != null);
+            sb.AppendLine("Capture check: " + (r.Advice.Length > 0 ? r.Advice : "nothing wrong found"));
+            foreach (string line in r.Lines) sb.AppendLine("   " + line);
+            for (int c = 0; c < 4; c++)
+            {
+                if (r.Corners[c] == null) continue;
+                try { if (imageDir != null) r.Corners[c].Save(Path.Combine(imageDir, "strip-" + CornerNames[c] + ".png"), ImageFormat.Png); }
+                catch (Exception ex) { sb.AppendLine("   could not save the " + CornerNames[c] + " image: " + ex.Message); }
+                finally { r.Corners[c].Dispose(); }
+            }
+            return sb.ToString();
         }
 
         string StateJson()
@@ -1052,7 +1736,7 @@ namespace EdgeLink
                    ",\"snapshotAgeSec\":" + age.ToString("0.0", CultureInfo.InvariantCulture) +
                    ",\"snapshotId\":" + snapshotId +
                    ",\"stats\":{\"frames\":" + framesRead + ",\"pagesOk\":" + pagesOk + ",\"pagesBad\":" + pagesBad +
-                   ",\"snapshots\":" + snapshots + ",\"stripCorner\":" + Json.Esc(CornerNames[corner]) + ",\"lastError\":" + Json.Esc(lastError) +
+                   ",\"snapshots\":" + snapshots + ",\"stripCorner\":" + Json.Esc(CornerNames[corner]) + ",\"captureHint\":" + Json.Esc(captureHint ?? "") + ",\"lastError\":" + Json.Esc(lastError) +
                    ",\"https\":" + (HttpsEnabled ? "true" : "false") + ",\"requestsHttp\":" + requestsHttp +
                    ",\"requestsHttps\":" + requestsHttps + ",\"tlsFailures\":" + tlsFailures +
                    ",\"lastTlsError\":" + Json.Esc(lastTlsError) + "}" +

@@ -2134,14 +2134,14 @@ SlashCmdList.EDGELINK = function(msg)
         dirty = true
     elseif cmd == "services" then
         if arg == "on" or arg == "off" then ns.RunCommand(arg == "on" and "81" or "80")
-        else print("|cff7fd4ffEdgeLink|r /edgelink services on|off  (now: " .. (EdgeLinkDB.services and "on" or "off") .. ")") end
+        else print("|cff7fd4ffEdgeLink|r /edgelink services on||off  (now: " .. (EdgeLinkDB.services and "on" or "off") .. ")") end
     elseif cmd == "corner" then
         if CORNERS[arg] then
             EdgeLinkDB.corner = arg
             ns.PlaceStrip()
             print("|cff7fd4ffEdgeLink|r strip moved to the " .. ({ tl = "top-left", tr = "top-right", bl = "bottom-left", br = "bottom-right" })[arg] .. " corner. The companion finds it on its own within a second or two.")
         else
-            print("|cff7fd4ffEdgeLink|r /edgelink corner tl|tr|bl|br  (now: " .. (EdgeLinkDB.corner or "tl") .. ")")
+            print("|cff7fd4ffEdgeLink|r /edgelink corner tl||tr||bl||br  (now: " .. (EdgeLinkDB.corner or "tl") .. ")")
         end
     elseif cmd == "rate" and tonumber(arg) then
         EdgeLinkDB.pageInterval = math.max(0.03, tonumber(arg))
@@ -2186,7 +2186,7 @@ SlashCmdList.EDGELINK = function(msg)
             dirty = true
         end
         print("|cff7fd4ffEdgeLink|r friends and group on the Edge map: " .. (EdgeLinkDB.friends == false and "off" or "on") ..
-            ". /edgelink friends on|off")
+            ". /edgelink friends on||off")
         return
     elseif cmd == "areas" and (arg == "on" or arg == "off") then
         EdgeLinkDB.questAreas = arg == "on"
@@ -2204,7 +2204,13 @@ SlashCmdList.EDGELINK = function(msg)
         return
     end
     local _, physH = GetPhysicalScreenSize()
-    print(string.format("|cff7fd4ffEdgeLink|r %s - snapshot %d, %d page(s), %d bytes, page every %.2fs, screen height %d px. Commands: /edgelink on|off|refresh|corner <tl|tr|bl|br>|services on|off|friends on|off|areas [on|off]|nodes|casts|recipes|rate <sec>",
+    -- Chat treats "|" as the start of an escape code (|r, |n, |t...), so a literal bar is written "||".
+    print(string.format("|cff7fd4ffEdgeLink|r %s - snapshot %d, %d page(s), %d bytes, page every %.2fs, screen height %d px, strip in the %s corner.",
         EdgeLinkDB.enabled and "ON" or "OFF", snapshotId, chunks and #chunks or 0,
-        lastPayload and #lastPayload or 0, EdgeLinkDB.pageInterval, physH or 0))
+        lastPayload and #lastPayload or 0, EdgeLinkDB.pageInterval, physH or 0, EdgeLinkDB.corner or "tl"))
+    print("  /edgelink on || off  -  show or hide the strip")
+    print("  /edgelink corner tl || tr || bl || br  -  move the strip to another corner")
+    print("  /edgelink refresh  -  send everything again")
+    print("  /edgelink services on || off,  friends on || off,  areas [on || off]")
+    print("  /edgelink nodes [clear],  casts,  recipes,  rate <seconds>")
 end
