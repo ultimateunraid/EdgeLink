@@ -1112,6 +1112,34 @@ namespace EdgeLink
             return parts.Count == 0 ? "none" : string.Join("; ", parts.ToArray());
         }
 
+        // Full executable paths of every running process with one of the given names (best effort).
+        public static List<string> RunningProcessPaths(string[] names)
+        {
+            List<string> paths = new List<string>();
+            foreach (string name in names)
+            {
+                Process[] ps;
+                try { ps = Process.GetProcessesByName(name); } catch (Exception) { continue; }
+                foreach (Process p in ps)
+                {
+                    try
+                    {
+                        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)p.Id);
+                        if (h != IntPtr.Zero)
+                        {
+                            StringBuilder sb = new StringBuilder(1024);
+                            int size = sb.Capacity;
+                            if (QueryFullProcessImageName(h, 0, sb, ref size)) paths.Add(sb.ToString());
+                            CloseHandle(h);
+                        }
+                    }
+                    catch (Exception) { }
+                    finally { p.Dispose(); }
+                }
+            }
+            return paths;
+        }
+
         // Version line ("## Version: 1.9.1") and interface line from the addon's .toc files.
         public static string AddonVersionIn(string addonDir, out string iface)
         {

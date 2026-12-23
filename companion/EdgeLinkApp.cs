@@ -99,12 +99,17 @@ namespace EdgeLink
         public bool Icons = true;
         public bool CheckUpdates = true;
         public int IntervalMs = 33;
+        public string WowPath;                   // optional custom WoW folder(s), semicolon-separated
         public string UpdateFeed;                // testing / mirror only (https); normally empty
 
         public static Settings Load()
         {
+            return Load(Path.Combine(App.ExeDir, "EdgeLink.ini"));
+        }
+
+        public static Settings Load(string path)
+        {
             Settings s = new Settings();
-            string path = Path.Combine(App.ExeDir, "EdgeLink.ini");
             if (!File.Exists(path)) return s;
             foreach (string raw in File.ReadAllLines(path))
             {
@@ -119,6 +124,7 @@ namespace EdgeLink
                 else if (k == "icons") s.Icons = !(v.Equals("false", StringComparison.OrdinalIgnoreCase) || v == "0");
                 else if (k == "checkupdates") s.CheckUpdates = !(v.Equals("false", StringComparison.OrdinalIgnoreCase) || v == "0");
                 else if (k == "intervalms" && int.TryParse(v, out n) && n >= 10 && n <= 1000) s.IntervalMs = n;
+                else if (k == "wowpath" && v.Length > 0) s.WowPath = v;
                 else if (k == "updatefeed" && v.Length > 0) s.UpdateFeed = v;
             }
             return s;
@@ -366,23 +372,99 @@ namespace EdgeLink
             OpenUrl(pkg); // iCUE handles .icuewidget files
         }
 
-        // WoW installs: registry InstallPath plus the default folders; game flavors are the _name_ subfolders.
-        static List<string> FindWowRoots()
+        static readonly string[] WowExeNames = new string[] { "Wow", "WowClassic", "WowB", "WowT" };
+
+        // Turns a WoW root, flavor folder (_retail_, _forever_, ...), exe path or DisplayIcon into the parent WoW root.
+        internal static string NormalizeWowRoot(string path)
         {
-            List<string> roots = new List<string>();
+            if (string.IsNullOrEmpty(path)) return null;
+            string p = path.Trim();
+            int comma = p.LastIndexOf(',');
+            if (comma > 0)
+            {
+                string before = p.Substring(0, comma).Trim().Trim('"');
+                if (before.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) p = before;
+            }
+            p = p.Trim().Trim('"').TrimEnd('\\', '/');
+            if (p.Length == 0) return null;
             try
             {
-                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft"))
+                if (p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    p = Path.GetDirectoryName(p);
+                if (string.IsNullOrEmpty(p)) return null;
+                DirectoryInfo d = new DirectoryInfo(p.TrimEnd('\\', '/'));
+                return d.Name.StartsWith("_") && d.Parent != null ? d.Parent.FullName : d.FullName;
+            }
+            catch { return null; }
+        }
+
+        static void AddWowRoot(List<string> roots, string path)
+        {
+            string root = NormalizeWowRoot(path);
+            if (!string.IsNullOrEmpty(root)) roots.Add(root);
+        }
+
+        internal static List<string> ParseWowPaths(string raw)
+        {
+            List<string> roots = new List<string>();
+            if (string.IsNullOrEmpty(raw)) return roots;
+            foreach (string part in raw.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                AddWowRoot(roots, part);
+            return roots.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        internal static void AddUninstallRoots(List<string> roots, RegistryKey hive, string uninstallPath)
+        {
+            try
+            {
+                using (RegistryKey parent = hive.OpenSubKey(uninstallPath))
                 {
-                    string p = k == null ? null : k.GetValue("InstallPath") as string;
-                    if (!string.IsNullOrEmpty(p))
+                    if (parent == null) return;
+                    foreach (string subName in parent.GetSubKeyNames())
                     {
-                        DirectoryInfo d = new DirectoryInfo(p.TrimEnd('\\'));
-                        roots.Add(d.Name.StartsWith("_") && d.Parent != null ? d.Parent.FullName : d.FullName);
+                        if (!subName.StartsWith("World of Warcraft", StringComparison.OrdinalIgnoreCase)) continue;
+                        try
+                        {
+                            using (RegistryKey sub = parent.OpenSubKey(subName))
+                            {
+                                if (sub == null) continue;
+                                string loc = sub.GetValue("InstallLocation") as string;
+                                if (!string.IsNullOrEmpty(loc)) { AddWowRoot(roots, loc); continue; }
+                                AddWowRoot(roots, sub.GetValue("DisplayIcon") as string);
+                            }
+                        }
+                        catch { }
                     }
                 }
             }
             catch { }
+        }
+
+        // WoW installs: optional EdgeLink.ini WowPath, legacy Blizzard InstallPath, modern Battle.net
+        // Uninstall entries, any running WoW client, plus the default folders; game flavors are the _name_ subfolders.
+        internal static List<string> FindWowRoots()
+        {
+            List<string> roots = new List<string>();
+            try { roots.AddRange(ParseWowPaths(Settings.Load().WowPath)); } catch { }
+            foreach (string keyPath in new string[] {
+                @"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft",
+                @"SOFTWARE\Blizzard Entertainment\World of Warcraft"
+            })
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.LocalMachine.OpenSubKey(keyPath))
+                    {
+                        if (k != null) AddWowRoot(roots, k.GetValue("InstallPath") as string);
+                    }
+                }
+                catch { }
+            }
+            AddUninstallRoots(roots, Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall");
+            AddUninstallRoots(roots, Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+            AddUninstallRoots(roots, Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+            foreach (string exe in SystemInfo.RunningProcessPaths(WowExeNames))
+                AddWowRoot(roots, exe);
             roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "World of Warcraft"));
             roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "World of Warcraft"));
             return roots.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -390,8 +472,13 @@ namespace EdgeLink
 
         static List<string> FindWowFlavors()
         {
+            return FindWowFlavors(FindWowRoots());
+        }
+
+        internal static List<string> FindWowFlavors(IEnumerable<string> roots)
+        {
             List<string> flavors = new List<string>();
-            foreach (string root in FindWowRoots())
+            foreach (string root in roots)
             {
                 if (!Directory.Exists(root)) continue;
                 foreach (string dir in Directory.GetDirectories(root, "_*_"))
@@ -413,10 +500,15 @@ namespace EdgeLink
         // Copies addon\EdgeLink into every WoW flavor found. Returns how many copies succeeded; -1 = addon files missing.
         internal static int InstallAddonFiles(StringBuilder report)
         {
-            string src = Path.Combine(App.ExeDir, "addon", "EdgeLink");
+            return InstallAddonFiles(report, App.ExeDir, FindWowFlavors());
+        }
+
+        internal static int InstallAddonFiles(StringBuilder report, string exeDir, IEnumerable<string> flavors)
+        {
+            string src = Path.Combine(exeDir, "addon", "EdgeLink");
             if (!Directory.Exists(src)) { report.AppendLine("Addon files not found next to EdgeLink.exe"); return -1; }
             int ok = 0;
-            foreach (string flavor in FindWowFlavors())
+            foreach (string flavor in flavors)
             {
                 string dst = Path.Combine(flavor, "Interface", "AddOns", "EdgeLink");
                 try { CopyDir(src, dst); ok++; report.AppendLine("Installed:  " + dst); }
@@ -428,8 +520,13 @@ namespace EdgeLink
         // Removes Interface\AddOns\EdgeLink from every WoW flavor found (saved variables are left alone).
         internal static int RemoveAddonFiles(StringBuilder report)
         {
+            return RemoveAddonFiles(report, FindWowFlavors());
+        }
+
+        internal static int RemoveAddonFiles(StringBuilder report, IEnumerable<string> flavors)
+        {
             int ok = 0;
-            foreach (string flavor in FindWowFlavors())
+            foreach (string flavor in flavors)
             {
                 string dst = Path.Combine(flavor, "Interface", "AddOns", "EdgeLink");
                 if (!Directory.Exists(dst)) continue;
@@ -452,7 +549,7 @@ namespace EdgeLink
             }
             if (report.Length == 0)
             {
-                MessageBox.Show("No World of Warcraft installation was found. Copy the addon\\EdgeLink folder into your game's Interface\\AddOns folder by hand.", "EdgeLink", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("No World of Warcraft installation was found. Set WowPath= in EdgeLink.ini or copy the addon\\EdgeLink folder into your game's Interface\\AddOns folder by hand.", "EdgeLink", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             report.AppendLine();
@@ -474,7 +571,7 @@ namespace EdgeLink
                 found.Add(Path.GetFileName(f) + (v == null ? " (no addon)" : " (addon " + (v.Length > 0 ? v : "?") + ")"));
             }
             string s = "WoW folders searched: " + string.Join(", ", parts.ToArray()) + ". Clients: " + (found.Count > 0 ? string.Join(", ", found.ToArray()) : "none");
-            string running = SystemInfo.ListProcesses(new string[] { "Wow", "WowClassic", "WowB", "WowT" });
+            string running = SystemInfo.ListProcesses(WowExeNames);
             if (running != "none")
             {
                 s += ". Running: " + running;
@@ -493,7 +590,8 @@ namespace EdgeLink
                 App.Log(SystemInfo.DescribeEnvironment());
                 foreach (string m in SystemInfo.Monitors()) App.Log("Monitor: " + m);
                 App.Log("Settings: ProcessNames=" + string.Join(",", settings.ProcessNames) + ", IntervalMs=" + settings.IntervalMs + ", Icons=" + settings.Icons +
-                        ", CheckUpdates=" + settings.CheckUpdates + (settings.UpdateFeed != null ? ", custom UpdateFeed" : "") +
+                        ", CheckUpdates=" + settings.CheckUpdates + (settings.WowPath != null ? ", WowPath=" + settings.WowPath : "") +
+                        (settings.UpdateFeed != null ? ", custom UpdateFeed" : "") +
                         ", control of WoW " + (ReadAllowInput() ? "on" : "off"));
             }
             catch (Exception ex) { App.Log("Environment check failed: " + ex.Message); }
