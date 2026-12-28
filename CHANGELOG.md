@@ -2,6 +2,16 @@
 
 Each version's section becomes the notes of its GitHub release, and EdgeLink shows those notes on the Edge before you upgrade. Keep the heading format `## <version>`.
 
+## Unreleased
+
+### New
+- **EdgeLink finds World of Warcraft on any drive.** It now looks at the running game, the registry, Battle.net's own records, Windows' installed apps and common folders on every fixed drive, not just Program Files.
+- **WoW folder page in setup:** shows the folder it found, or asks you to browse to it when there is none. Folders without WoW in them are refused, and you can skip the addon.
+- **Choose WoW folder...** in the tray menu. Your choice is remembered for updates and uninstalling.
+
+### Fixed
+- Setup no longer finishes quietly when the addon could not be installed: it tells you, and after a silent update the tray icon does.
+
 ## 1.9.2
 
 ### Fixed

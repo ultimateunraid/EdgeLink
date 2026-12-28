@@ -10,7 +10,7 @@ set OUT=..\dist\EdgeLink
 if not exist "%OUT%" mkdir "%OUT%"
 "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /out:"%OUT%\EdgeLink.exe" /win32icon:EdgeLink.ico ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll ^
-  AssemblyInfo.cs EdgeLinkApp.cs EdgeLinkCore.cs Updater.cs
+  AssemblyInfo.cs EdgeLinkApp.cs EdgeLinkCore.cs Updater.cs WowFinder.cs
 if errorlevel 1 ( echo BUILD FAILED & exit /b 1 )
 robocopy ..\widget "%OUT%\widget" /MIR /NFL /NDL /NJH /NJS >nul
 robocopy ..\addon "%OUT%\addon" /MIR /NFL /NDL /NJH /NJS >nul
