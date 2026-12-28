@@ -58,7 +58,7 @@ Optional addons: **Auctionator** or **Auctioneer** (auction values for your bags
 ## Install
 
 1. Download `EdgeLink-Setup-<version>.exe` from the [latest release](https://github.com/ultimateunraid/EdgeLink/releases/latest) and run it. It installs for your Windows user only, so there is no administrator prompt.
-2. Setup copies the tray app, installs the WoW addon into your game folder, and can start EdgeLink with Windows.
+2. Setup copies the tray app, installs the WoW addon into your game folder, and can start EdgeLink with Windows. It looks for WoW on every drive and shows what it found; if it finds nothing, or the wrong one, click **Browse** and choose your World of Warcraft folder. To change it later, use **Choose WoW folder...** in the tray menu.
 3. On the last page, leave **Add the widget to iCUE** ticked. iCUE opens its import prompt: accept it, then add the widget to the Edge at full width. iCUE has no silent install for widgets, so this one step is yours.
 4. Log in to WoW (or type `/reload`).
 
@@ -157,6 +157,7 @@ python tests/input_test.py
 ## Troubleshooting
 
 - **Widget says "WoW not running" or "Waiting for addon":** the game window must be on screen and not minimised, with the addon enabled. Loading screens and a hidden interface (Alt+Z) pause the data. A performance overlay drawn over the top-left corner of the game (for example a GPU vendor's FPS bar) covers the pixel strip and has the same effect: move the overlay, or move the strip with `/edgelink corner tr` (or `bl`, `br`).
+- **The addon isn't in WoW's addon list:** right-click the tray icon, pick **Choose WoW folder...** and choose the World of Warcraft folder you play from, then restart WoW. For a silent install, pass the folder to setup: `/SILENT /WOWDIR="D:\Games\World of Warcraft"`.
 - **A tap does nothing in WoW:** check the tray option is ticked, and that the chat box is not open; key presses are ignored while you are typing.
 - **No herbs or ore on the map:** nodes are learned as you gather. `/edgelink casts` shows what the addon saw.
 - **No recipes or bank items:** open the profession window or the bank once.

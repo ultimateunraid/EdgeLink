@@ -48,18 +48,36 @@ namespace EdgeLink
             if (args.Length > 0)
             {
                 string a = args[0].ToLowerInvariant();
+                if (a == "--find-wow" && args.Length > 1) return FindWow(args[1], args.Length > 2 ? args[2] : null);
                 if (a == "--install-addon" || a == "--uninstall-addon")
                 {
                     StringBuilder report = new StringBuilder();
-                    int done = a == "--install-addon" ? TrayContext.InstallAddonFiles(report) : TrayContext.RemoveAddonFiles(report);
+                    int done = 0, failed = 0;
+                    int at = Array.FindIndex(args, x => x.Equals("--wow", StringComparison.OrdinalIgnoreCase));
+                    string chosen = at > 0 && at + 1 < args.Length ? args[at + 1] : null;
+                    if (a == "--uninstall-addon") done = TrayContext.RemoveAddonFiles(report);
+                    else if (chosen != null && !TrayContext.UseWowFolder(chosen)) report.AppendLine("No World of Warcraft in " + chosen);
+                    else done = TrayContext.InstallAddonFiles(report, out failed);
                     Log(a + ": " + report.ToString().Replace(Environment.NewLine, " | ").TrimEnd(' ', '|'));
                     Log(TrayContext.DescribeWowSearch(true));
-                    // 0 = at least one game folder handled, 2 = nothing found or copied
-                    return done > 0 ? 0 : 2;
+                    // 0 = done, 2 = nothing found or copied, 3 = some game folders failed (setup tells the user)
+                    return done <= 0 ? 2 : failed > 0 ? 3 : 0;
                 }
             }
             RunTray();
             return 0;
+        }
+
+        // Setup's WoW folder page. Without a folder: writes every WoW found, best first. With one: writes the WoW folder
+        // it belongs to. One path per line, UTF-8. Returns 0 when there is at least one, 2 when there is none.
+        static int FindWow(string outFile, string folder)
+        {
+            List<string> roots = new List<string>();
+            if (folder == null) roots.AddRange(WowFinder.Find().Select(f => f.Root));
+            else if (WowFinder.ToRoot(folder) != null) roots.Add(WowFinder.ToRoot(folder));
+            try { File.WriteAllLines(outFile, roots.ToArray(), new UTF8Encoding(true)); }
+            catch (Exception ex) { Log("--find-wow: " + ex.Message); return 1; }
+            return roots.Count > 0 ? 0 : 2;
         }
 
         static void RunTray()
@@ -203,6 +221,7 @@ namespace EdgeLink
             menu.Items.Add(new ToolStripMenuItem("Open widget in browser", null, delegate { OpenUrl("http://localhost:" + settings.Port + "/"); }));
             menu.Items.Add(new ToolStripMenuItem("Install widget in iCUE", null, delegate { InstallWidget(); }));
             menu.Items.Add(new ToolStripMenuItem("Install / update WoW addon", null, delegate { InstallAddon(); }));
+            menu.Items.Add(new ToolStripMenuItem("Choose WoW folder...", null, delegate { if (ChooseWowFolder()) InstallAddon(); }));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(inputItem);
             menu.Items.Add(startupItem);
@@ -245,6 +264,28 @@ namespace EdgeLink
                     "It lives here in the system tray. Right-click for options, such as installing the WoW addon and the iCUE widget.", ToolTipIcon.Info);
                 try { File.WriteAllText(firstRun, DateTime.Now.ToString("o")); } catch { }
             }
+            ThreadPool.QueueUserWorkItem(delegate { NoticeIfNoWow(); });
+        }
+
+        // A silent update cannot show setup's message, so say it here, once per version, when there is no WoW folder.
+        void NoticeIfNoWow()
+        {
+            try
+            {
+                if (WowFinder.Find().Count > 0) return;
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(SettingsKey))
+                {
+                    if (k.GetValue("NoWowNotice") as string == Application.ProductVersion) return;
+                    k.SetValue("NoWowNotice", Application.ProductVersion);
+                }
+                App.Log(DescribeWowSearch(false));
+                ui.Post(delegate
+                {
+                    tray.ShowBalloonTip(10000, "EdgeLink can't find World of Warcraft",
+                        "The WoW addon isn't installed. Right-click this icon and pick \"Choose WoW folder...\".", ToolTipIcon.Warning);
+                }, null);
+            }
+            catch (Exception ex) { App.Log("WoW folder check failed: " + ex.Message); }
         }
 
         // Kept for the existing test: "v1.7.0" newer than the running 1.6.0.0?
@@ -366,41 +407,39 @@ namespace EdgeLink
             OpenUrl(pkg); // iCUE handles .icuewidget files
         }
 
-        // WoW installs: registry InstallPath plus the default folders; game flavors are the _name_ subfolders.
-        static List<string> FindWowRoots()
-        {
-            List<string> roots = new List<string>();
-            try
-            {
-                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft"))
-                {
-                    string p = k == null ? null : k.GetValue("InstallPath") as string;
-                    if (!string.IsNullOrEmpty(p))
-                    {
-                        DirectoryInfo d = new DirectoryInfo(p.TrimEnd('\\'));
-                        roots.Add(d.Name.StartsWith("_") && d.Parent != null ? d.Parent.FullName : d.FullName);
-                    }
-                }
-            }
-            catch { }
-            roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "World of Warcraft"));
-            roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "World of Warcraft"));
-            return roots.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        }
-
+        // Every game client in every WoW folder found (see WowFinder).
         static List<string> FindWowFlavors()
         {
-            List<string> flavors = new List<string>();
-            foreach (string root in FindWowRoots())
+            return WowFinder.Find().SelectMany(f => WowFinder.Flavors(f.Root)).ToList();
+        }
+
+        // Remembers the WoW folder the user picked; false when there is no WoW in it.
+        internal static bool UseWowFolder(string path)
+        {
+            string root = WowFinder.ToRoot(path);
+            if (root == null) return false;
+            WowFinder.Remember(root);
+            App.Log("WoW folder chosen: " + root);
+            return true;
+        }
+
+        // Asks for the WoW folder until it gets one with WoW in it, or the user cancels.
+        static bool ChooseWowFolder()
+        {
+            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
             {
-                if (!Directory.Exists(root)) continue;
-                foreach (string dir in Directory.GetDirectories(root, "_*_"))
+                dlg.Description = "Choose your World of Warcraft folder (the one with _forever_ or _retail_ inside).";
+                dlg.ShowNewFolderButton = false;
+                WowFinder.Found best = WowFinder.Find().FirstOrDefault();
+                if (best != null) dlg.SelectedPath = best.Root;
+                while (dlg.ShowDialog() == DialogResult.OK)
                 {
-                    if (Directory.Exists(Path.Combine(dir, "Interface")) || Directory.GetFiles(dir, "Wow*.exe").Length > 0)
-                        if (!flavors.Contains(dir, StringComparer.OrdinalIgnoreCase)) flavors.Add(dir);
+                    if (UseWowFolder(dlg.SelectedPath)) return true;
+                    if (MessageBox.Show("There is no World of Warcraft in:\n" + dlg.SelectedPath + "\n\nChoose another folder?", "EdgeLink",
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return false;
                 }
             }
-            return flavors;
+            return false;
         }
 
         static void CopyDir(string src, string dst)
@@ -410,17 +449,18 @@ namespace EdgeLink
             foreach (string d in Directory.GetDirectories(src)) CopyDir(d, Path.Combine(dst, Path.GetFileName(d)));
         }
 
-        // Copies addon\EdgeLink into every WoW flavor found. Returns how many copies succeeded; -1 = addon files missing.
-        internal static int InstallAddonFiles(StringBuilder report)
+        // Copies addon\EdgeLink into the WoW clients (WowFinder.InstallTargets). Returns how many copies succeeded; -1 = addon files missing.
+        internal static int InstallAddonFiles(StringBuilder report, out int failed)
         {
+            failed = 0;
             string src = Path.Combine(App.ExeDir, "addon", "EdgeLink");
             if (!Directory.Exists(src)) { report.AppendLine("Addon files not found next to EdgeLink.exe"); return -1; }
             int ok = 0;
-            foreach (string flavor in FindWowFlavors())
+            foreach (string flavor in WowFinder.InstallTargets(WowFinder.Find()))
             {
                 string dst = Path.Combine(flavor, "Interface", "AddOns", "EdgeLink");
                 try { CopyDir(src, dst); ok++; report.AppendLine("Installed:  " + dst); }
-                catch (Exception ex) { report.AppendLine("Failed:  " + dst + "\n   " + ex.Message); }
+                catch (Exception ex) { failed++; report.AppendLine("Failed:  " + dst + "\n   " + ex.Message); }
             }
             return ok;
         }
@@ -442,7 +482,7 @@ namespace EdgeLink
         void InstallAddon()
         {
             StringBuilder report = new StringBuilder();
-            int n = InstallAddonFiles(report);
+            int failed, n = InstallAddonFiles(report, out failed);
             App.Log("Addon install: " + report.ToString().Replace(Environment.NewLine, " | ").TrimEnd(' ', '|'));
             App.Log(DescribeWowSearch(true));
             if (n < 0)
@@ -452,7 +492,8 @@ namespace EdgeLink
             }
             if (report.Length == 0)
             {
-                MessageBox.Show("No World of Warcraft installation was found. Copy the addon\\EdgeLink folder into your game's Interface\\AddOns folder by hand.", "EdgeLink", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (MessageBox.Show("EdgeLink couldn't find World of Warcraft, so the addon isn't installed.\n\nChoose your WoW folder now?", "EdgeLink",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes && ChooseWowFolder()) InstallAddon();
                 return;
             }
             report.AppendLine();
@@ -463,9 +504,8 @@ namespace EdgeLink
         // Where the addon installer looked, what it found, and whether the WoW that is running is one of those clients.
         internal static string DescribeWowSearch(bool afterInstall)
         {
-            List<string> parts = new List<string>();
-            foreach (string root in FindWowRoots()) parts.Add(root + (Directory.Exists(root) ? "" : " (missing)"));
-            List<string> flavors = FindWowFlavors();
+            List<WowFinder.Found> roots = WowFinder.Find();
+            List<string> flavors = roots.SelectMany(f => WowFinder.Flavors(f.Root)).ToList();
             List<string> found = new List<string>();
             foreach (string f in flavors)
             {
@@ -473,7 +513,7 @@ namespace EdgeLink
                 string v = Directory.Exists(dir) ? SystemInfo.AddonVersionIn(dir, out iface) : null;
                 found.Add(Path.GetFileName(f) + (v == null ? " (no addon)" : " (addon " + (v.Length > 0 ? v : "?") + ")"));
             }
-            string s = "WoW folders searched: " + string.Join(", ", parts.ToArray()) + ". Clients: " + (found.Count > 0 ? string.Join(", ", found.ToArray()) : "none");
+            string s = "WoW folders found: " + WowFinder.Describe(roots) + ". Clients: " + (found.Count > 0 ? string.Join(", ", found.ToArray()) : "none");
             string running = SystemInfo.ListProcesses(new string[] { "Wow", "WowClassic", "WowB", "WowT" });
             if (running != "none")
             {
