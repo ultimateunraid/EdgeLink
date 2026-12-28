@@ -2,7 +2,7 @@
 
 Each version's section becomes the notes of its GitHub release, and EdgeLink shows those notes on the Edge before you upgrade. Keep the heading format `## <version>`.
 
-## Unreleased
+## 1.10.0
 
 ### New
 - **EdgeLink finds World of Warcraft on any drive.** It now looks at the running game, the registry, Battle.net's own records, Windows' installed apps and common folders on every fixed drive, not just Program Files.
